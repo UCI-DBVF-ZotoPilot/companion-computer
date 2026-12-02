@@ -2,10 +2,17 @@ import argparse
 import logging
 import os
 import time
+from typing import List, Optional, Tuple
 from pymavlink import mavutil
 import serial
 
-HEARTBEAT_TIMEOUT_SECONDS: float = 5.0
+HEARTBEAT_TIMEOUT_SECONDS: float = 3.0
+
+def is_cube_heartbeat(message) -> bool:
+    """True only for a HEARTBEAT from system 1, component 1."""
+    return (message.get_type() == "HEARTBEAT"
+            and message.get_srcSystem() == 1
+            and message.get_srcComponent() == 1)
 
 def setup_logger(log_path: str) -> logging.Logger:
     """Configure file and console logging for the MAVLink bridge."""
@@ -41,13 +48,18 @@ def detect_flight_controller_port(default_port: str) -> str:
     except OSError:
         return default_port
 
-def connect_flight_controller(port: str, baud: int, logger: logging.Logger) -> mavutil.mavfile | None:
+def connect_flight_controller(port: str, baud: int, logger: logging.Logger) -> Optional[mavutil.mavfile]:
     """Establish a MAVLink serial connection and wait for the flight controller heartbeat."""
-    connection: mavutil.mavfile | None = None
+    connection: Optional[mavutil.mavfile] = None
     try:
         connection = mavutil.mavlink_connection(port, baud=baud, source_system=1, source_component=191)
         logger.info(f"Waiting for heartbeat on {port} at {baud} baud...")
-        heartbeat = connection.wait_heartbeat(timeout=10)
+        heartbeat = None
+        deadline: float = time.time() + 10.0
+        while heartbeat is None and time.time() < deadline:
+            candidate = connection.recv_match(type="HEARTBEAT", blocking=True, timeout=0.5)
+            if candidate is not None and is_cube_heartbeat(candidate):
+                heartbeat = candidate
         if heartbeat is None:
             logger.warning(f"Timed out waiting for heartbeat on {port}.")
             connection.close()
@@ -66,7 +78,7 @@ def connect_flight_controller(port: str, baud: int, logger: logging.Logger) -> m
 def request_telemetry_streams(connection: mavutil.mavfile, logger: logging.Logger) -> bool:
     """Request standard telemetry message intervals from the flight controller."""
     try:
-        messages: list[tuple[int, int]] = [
+        messages: List[Tuple[int, int]] = [
             (mavutil.mavlink.MAVLINK_MSG_ID_SYS_STATUS, 200000),
             (mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, 100000),
             (mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, 100000),
@@ -111,9 +123,10 @@ def send_approved_test_command(connection: mavutil.mavfile, logger: logging.Logg
 def run_bridge(default_port: str = "/dev/ttyACM1", baud: int = 115200) -> None:
     """Main loop maintaining companion heartbeat, telemetry ingestion, and auto-reconnection."""
     logger: logging.Logger = setup_logger("/var/log/dbvf/comms.log")
-    connection: mavutil.mavfile | None = None
+    connection: Optional[mavutil.mavfile] = None
     last_heartbeat_sent: float = 0.0
-    last_message_recieved: float = 0.0
+    last_message_received: float = 0.0
+    link_lost_since: float = 0.0
 
     while True:
         try:
@@ -123,14 +136,17 @@ def run_bridge(default_port: str = "/dev/ttyACM1", baud: int = 115200) -> None:
                 if connection is None:
                     time.sleep(2.0)
                     continue
+                if link_lost_since:
+                    logger.info(f"Cube link restored after {time.time() - link_lost_since:.1f}s without a heartbeat.")
+                    link_lost_since = 0.0
                 request_telemetry_streams(connection, logger)
                 send_approved_test_command(connection, logger)
-                last_message_recieved = time.time()
+                last_message_received = time.time()
 
             current_time: float = time.time()
-            if current_time - last_message_recieved > HEARTBEAT_TIMEOUT_SECONDS:
-                logger.error(f"No messages from flight controller for {HEARTBEAT_TIMEOUT_SECONDS:.0f}s. "
-                             "Treating link as dead, reconnecting...")
+            if current_time - last_message_received > HEARTBEAT_TIMEOUT_SECONDS:
+                logger.warning(f"No Cube heartbeat for {HEARTBEAT_TIMEOUT_SECONDS:.0f}s. Link lost, reconnecting...")
+                link_lost_since = last_message_received
                 try:
                     connection.close()
                 except Exception:
@@ -147,17 +163,17 @@ def run_bridge(default_port: str = "/dev/ttyACM1", baud: int = 115200) -> None:
                 )
                 last_heartbeat_sent = current_time
 
-            message = connection.recv_match(blocking=True, timeout=1.0)
+            message = connection.recv_match(blocking=True, timeout=0.2)
             if message is None:
                 continue
 
             message_type: str = message.get_type()
             if message_type == "BAD_DATA":
                 continue
-            last_message_recieved = time.time()
-            if message_type == "HEARTBEAT":
+            if is_cube_heartbeat(message):
+                last_message_received = time.time()
                 armed: bool = bool(message.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-                logger.info(f"Flight Controller Status -> Armed: {armed} | Custom Mode: {message.custom_mode}")
+                logger.info(f"Flight Controller Status -> Armed: {armed} | Mode: {mavutil.mode_string_v10(message)}")
             elif message_type == "GLOBAL_POSITION_INT":
                 relative_altitude_feet: float = (message.relative_alt / 1000.0) * 3.28084
                 logger.info(f"Position -> Lat: {message.lat / 1e7:.6f}, Lon: {message.lon / 1e7:.6f}, Alt AGL: {relative_altitude_feet:.2f} ft")
@@ -167,6 +183,8 @@ def run_bridge(default_port: str = "/dev/ttyACM1", baud: int = 115200) -> None:
 
         except (OSError, serial.SerialException) as error:
             logger.error(f"Serial link lost ({error}). Attempting recovery...")
+            if not link_lost_since:
+                link_lost_since = last_message_received
             if connection is not None:
                 try:
                     connection.close()
